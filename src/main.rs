@@ -1,0 +1,756 @@
+mod schema;
+
+use std::env;
+use std::time::Duration;
+
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::routing::post;
+use axum::Json;
+use axum::Router;
+use dotenvy::dotenv;
+use serde::Deserialize;
+use serde::Serialize;
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::MySqlPool;
+use tokio::net::TcpListener;
+
+
+#[derive(Clone)]
+struct AppState
+{
+	db: MySqlPool,
+
+	/// Other services send this as `Authorization: Bearer <key>`
+	service_key: String,
+}
+
+#[derive(Deserialize)]
+struct SecurityAssetRequest
+{
+	cik: String,
+	name: String,
+
+	/// Unknown sectors and industries are stored as "Other"
+	sector: String,
+	industry: String,
+}
+
+#[derive(Deserialize)]
+struct CryptocurrencyAssetRequest
+{
+	coingecko_id: String,
+	name: String,
+
+	/// Unknown sectors are stored as "Other", unknown industries as "Decentralized Protocol"
+	sector: String,
+	industry: String,
+}
+
+#[derive(Serialize)]
+struct AssetResponse
+{
+	asset_id: u64,
+}
+
+/**
+* Creates this service's tables (migrations run once each), seeds sectors and industries, and links existing security
+* and cryptocurrency assets to their CIK / CoinGecko id.
+*/
+async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Error>>
+{
+	sqlx::query(
+		r#"
+			CREATE TABLE IF NOT EXISTS service_asset_schema_migration (
+				name VARCHAR(255) NOT NULL PRIMARY KEY,
+				applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)
+		"#
+	).execute(
+		db
+	).await?;
+
+	let applied: Vec<(String,)> = sqlx::query_as("SELECT name FROM service_asset_schema_migration").fetch_all(
+		db
+	).await?;
+
+	for (name, statements) in schema::MIGRATIONS
+	{
+		if applied.iter().any(|(applied_name,)| applied_name == name)
+		{
+			continue;
+		}
+
+		println!("Applying migration {}..", name);
+
+		for statement in statements.iter()
+		{
+			sqlx::query(statement).execute(db).await.map_err(|e| format!("Migration {} failed: {}", name, e))?;
+		}
+
+		sqlx::query("INSERT INTO service_asset_schema_migration (name) VALUES (?)").bind(name).execute(db).await?;
+	}
+
+	for statement in schema::SEED
+	{
+		sqlx::query(statement).execute(db).await?;
+	}
+
+	// Assets created before this service only link to their CIK through security.asset_id
+	let (legacy_link_count,): (i64,) = sqlx::query_as(
+		r#"
+			SELECT COUNT(*)
+			FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = 'security' AND column_name = 'asset_id'
+		"#
+	).fetch_one(
+		db
+	).await?;
+
+	if legacy_link_count > 0
+	{
+		sqlx::query(
+			r#"
+				UPDATE asset
+				INNER JOIN security ON security.asset_id = asset.id
+				SET asset.security_cik = security.cik
+				WHERE asset.security_cik IS NULL
+			"#
+		).execute(
+			db
+		).await?;
+	}
+
+	// Same for cryptocurrencies, through cryptocurrency.asset_id
+	let (legacy_cryptocurrency_link_count,): (i64,) = sqlx::query_as(
+		r#"
+			SELECT COUNT(*)
+			FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = 'cryptocurrency' AND column_name = 'asset_id'
+		"#
+	).fetch_one(
+		db
+	).await?;
+
+	if legacy_cryptocurrency_link_count > 0
+	{
+		sqlx::query(
+			r#"
+				UPDATE asset
+				INNER JOIN cryptocurrency ON cryptocurrency.asset_id = asset.id
+				SET asset.cryptocurrency_coingecko_id = cryptocurrency.coingecko_id
+				WHERE asset.cryptocurrency_coingecko_id IS NULL
+			"#
+		).execute(
+			db
+		).await?;
+	}
+
+	Ok(())
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)>
+{
+	let expected_authorization: String = format!("Bearer {}", state.service_key);
+
+	let authorization: Option<&str> = headers.get("authorization").and_then(|v| v.to_str().ok());
+
+	if authorization != Some(expected_authorization.as_str())
+	{
+		return Err((StatusCode::UNAUTHORIZED, "Missing or wrong service key".to_string()));
+	}
+
+	Ok(())
+}
+
+/**
+* Creates the asset row for a security, or updates its name, sector and industry if one already exists for that CIK.
+* Calling it again with the same CIK returns the same asset id.
+*/
+async fn put_security_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(request): Json<SecurityAssetRequest>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	if request.cik.is_empty() || request.cik.len() > 12 || !request.cik.chars().all(|c| c.is_ascii_digit())
+	{
+		return Err((StatusCode::BAD_REQUEST, "cik must be 1 to 12 digits".to_string()));
+	}
+
+	if request.name.trim().is_empty() || request.name.len() > 255
+	{
+		return Err((StatusCode::BAD_REQUEST, "name must be 1 to 255 characters".to_string()));
+	}
+
+	let result = sqlx::query(
+		r#"
+			INSERT INTO asset (security_cik, name, type, sector, industry)
+			VALUES (
+				?,
+				?,
+				'security',
+				COALESCE((SELECT s.sector FROM sector s WHERE s.sector = ?), 'Other'),
+				COALESCE((SELECT i.industry FROM industry i WHERE i.industry = ?), 'Other')
+			)
+			ON DUPLICATE KEY UPDATE
+				id = LAST_INSERT_ID(id),
+				name = VALUES(name),
+				sector = VALUES(sector),
+				industry = VALUES(industry)
+		"#
+	).bind(
+		&request.cik
+	).bind(
+		&request.name
+	).bind(
+		&request.sector
+	).bind(
+		&request.industry
+	).execute(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save asset: {}", e))
+	)?;
+
+	Ok(Json(AssetResponse { asset_id: result.last_insert_id() }))
+}
+
+/**
+* Creates the asset row for a cryptocurrency, or updates its name, sector and industry if one already exists for that
+* CoinGecko id. Calling it again with the same CoinGecko id returns the same asset id.
+*/
+async fn put_cryptocurrency_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(request): Json<CryptocurrencyAssetRequest>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	if request.coingecko_id.trim().is_empty() || request.coingecko_id.len() > 255
+	{
+		return Err((StatusCode::BAD_REQUEST, "coingecko_id must be 1 to 255 characters".to_string()));
+	}
+
+	if request.name.trim().is_empty() || request.name.len() > 255
+	{
+		return Err((StatusCode::BAD_REQUEST, "name must be 1 to 255 characters".to_string()));
+	}
+
+	let result = sqlx::query(
+		r#"
+			INSERT INTO asset (cryptocurrency_coingecko_id, name, type, sector, industry)
+			VALUES (
+				?,
+				?,
+				'cryptocurrency',
+				COALESCE((SELECT s.sector FROM sector s WHERE s.sector = ?), 'Other'),
+				COALESCE((SELECT i.industry FROM industry i WHERE i.industry = ?), 'Decentralized Protocol')
+			)
+			ON DUPLICATE KEY UPDATE
+				id = LAST_INSERT_ID(id),
+				name = VALUES(name),
+				sector = VALUES(sector),
+				industry = VALUES(industry)
+		"#
+	).bind(
+		&request.coingecko_id
+	).bind(
+		&request.name
+	).bind(
+		&request.sector
+	).bind(
+		&request.industry
+	).execute(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save asset: {}", e))
+	)?;
+
+	Ok(Json(AssetResponse { asset_id: result.last_insert_id() }))
+}
+
+/**
+* Looks up the asset id for a security by its CIK (used by candle-service). 404 if this service has no asset for it.
+*/
+async fn get_security_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(cik): Path<String>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE security_cik = ?").bind(cik).fetch_optional(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
+	)?;
+
+	match row
+	{
+		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
+		None => Err((StatusCode::NOT_FOUND, "No asset for that CIK".to_string())),
+	}
+}
+
+/**
+* Looks up the asset id for a cryptocurrency by its CoinGecko id. 404 if this service has no asset for it.
+*/
+async fn get_cryptocurrency_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(coingecko_id): Path<String>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE cryptocurrency_coingecko_id = ?").bind(
+		coingecko_id
+	).fetch_optional(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
+	)?;
+
+	match row
+	{
+		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
+		None => Err((StatusCode::NOT_FOUND, "No asset for that CoinGecko id".to_string())),
+	}
+}
+
+fn app(state: AppState) -> Router
+{
+	Router::new().route("/health", get(|| async { "ok" })).route(
+		"/asset/security",
+		post(put_security_asset),
+	).route(
+		"/asset/cryptocurrency",
+		post(put_cryptocurrency_asset),
+	).route(
+		"/asset/security/:cik",
+		get(get_security_asset),
+	).route(
+		"/asset/cryptocurrency/:coingecko_id",
+		get(get_cryptocurrency_asset),
+	).with_state(
+		state
+	)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>>
+{
+	dotenv().ok();
+
+	let database_url: String = env::var("APP__DATABASE__URL").map_err(
+		|_| "APP__DATABASE__URL environment variable not set"
+	)?;
+
+	let service_key: String = env::var("APP__SERVICE_KEY").map_err(
+		|_| "APP__SERVICE_KEY environment variable not set"
+	)?;
+
+	let port: String = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+
+	let db: MySqlPool = MySqlPoolOptions::new().max_connections(5).acquire_timeout(Duration::from_secs(10)).connect(
+		&database_url
+	).await?;
+
+	prepare_database(&db).await?;
+
+	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
+	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
+	{
+		Ok(listener) => listener,
+		Err(_) => TcpListener::bind(format!("0.0.0.0:{}", port)).await?,
+	};
+
+	println!("service-asset listening on port {}", port);
+
+	axum::serve(listener, app(AppState { db, service_key })).await?;
+
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests
+{
+	use super::*;
+	use axum::body::Body;
+	use axum::http::Request;
+	use tower::ServiceExt;
+
+
+	const KEY: &str = "test-key";
+
+	async fn post_asset(db: &MySqlPool, uri: &str, authorization: Option<&str>, body: &str) -> (StatusCode, String)
+	{
+		let mut request = Request::builder().method("POST").uri(uri).header(
+			"content-type",
+			"application/json",
+		);
+
+		if let Some(authorization) = authorization
+		{
+			request = request.header("authorization", authorization);
+		}
+
+		let response = app(AppState { db: db.clone(), service_key: KEY.to_string() }).oneshot(
+			request.body(Body::from(body.to_string())).unwrap()
+		).await.unwrap();
+
+		let status: StatusCode = response.status();
+
+		let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+		(status, String::from_utf8(bytes.to_vec()).unwrap())
+	}
+
+	async fn get_asset(db: &MySqlPool, uri: &str, authorization: Option<&str>) -> (StatusCode, String)
+	{
+		let mut request = Request::builder().method("GET").uri(uri);
+
+		if let Some(authorization) = authorization
+		{
+			request = request.header("authorization", authorization);
+		}
+
+		let response = app(AppState { db: db.clone(), service_key: KEY.to_string() }).oneshot(
+			request.body(Body::empty()).unwrap()
+		).await.unwrap();
+
+		let status: StatusCode = response.status();
+
+		let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+		(status, String::from_utf8(bytes.to_vec()).unwrap())
+	}
+
+	fn lazy_db() -> MySqlPool
+	{
+		MySqlPoolOptions::new().connect_lazy("mysql://nobody@127.0.0.1:1/none").unwrap()
+	}
+
+	async fn test_db() -> MySqlPool
+	{
+		dotenv().ok();
+
+		let db: MySqlPool = MySqlPool::connect(&env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
+
+		prepare_database(&db).await.unwrap();
+
+		db
+	}
+
+	fn asset_id_of(body: &str) -> u64
+	{
+		serde_json::from_str::<serde_json::Value>(body).unwrap()["asset_id"].as_u64().unwrap()
+	}
+
+	#[tokio::test]
+	async fn rejects_missing_or_wrong_key()
+	{
+		let body: &str = r#"{"cik":"320193","name":"Apple","sector":"Technology","industry":"Consumer Electronics"}"#;
+
+		assert_eq!(post_asset(&lazy_db(), "/asset/security", None, body).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(
+			post_asset(&lazy_db(), "/asset/security", Some("Bearer wrong"), body).await.0,
+			StatusCode::UNAUTHORIZED,
+		);
+
+		let body: &str = r#"{"coingecko_id":"bitcoin","name":"Bitcoin","sector":"Layer 1","industry":"Other"}"#;
+
+		assert_eq!(post_asset(&lazy_db(), "/asset/cryptocurrency", None, body).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/cryptocurrency/bitcoin", None).await.0, StatusCode::UNAUTHORIZED);
+	}
+
+	#[tokio::test]
+	async fn rejects_bad_cik_and_name()
+	{
+		let authorization: String = format!("Bearer {}", KEY);
+
+		for body in [
+			r#"{"cik":"","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"12a4","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"1234567890123","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"1234","name":"  ","sector":"Other","industry":"Other"}"#,
+		]
+		{
+			assert_eq!(
+				post_asset(&lazy_db(), "/asset/security", Some(&authorization), body).await.0,
+				StatusCode::BAD_REQUEST,
+				"{}",
+				body,
+			);
+		}
+
+		for body in [
+			r#"{"coingecko_id":" ","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"coingecko_id":"bitcoin","name":"","sector":"Other","industry":"Other"}"#,
+		]
+		{
+			assert_eq!(
+				post_asset(&lazy_db(), "/asset/cryptocurrency", Some(&authorization), body).await.0,
+				StatusCode::BAD_REQUEST,
+				"{}",
+				body,
+			);
+		}
+	}
+
+	/**
+	* DB tests need APP__DATABASE__URL pointing at a scratch database. Run with:
+	* cargo test -- --ignored --test-threads=1
+	*/
+	#[tokio::test]
+	#[ignore]
+	async fn same_cik_returns_same_asset_and_updates_it()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999990'").execute(&db).await.unwrap();
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999990","name":"Test Corp","sector":"Technology","industry":"Consumer Electronics"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let first_id: u64 = asset_id_of(&body);
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999990","name":"Test Corp 2","sector":"Energy","industry":"Not A Real Industry"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), first_id, "same CIK must map to the same asset");
+
+		let (count, name, sector, industry, asset_type): (i64, String, String, String, String) = sqlx::query_as(
+			r#"
+				SELECT COUNT(*), MAX(name), MAX(sector), MAX(industry), MAX(type)
+				FROM asset
+				WHERE security_cik = '9999990'
+			"#
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(count, 1);
+		assert_eq!(name, "Test Corp 2");
+		assert_eq!(sector, "Energy");
+		assert_eq!(industry, "Other", "unknown industry falls back to Other");
+		assert_eq!(asset_type, "security");
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999990'").execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn prepare_database_links_existing_security_assets()
+	{
+		let db: MySqlPool = test_db().await;
+
+		sqlx::query(
+			"CREATE TABLE IF NOT EXISTS security (asset_id INT NOT NULL, cik VARCHAR(12) NOT NULL PRIMARY KEY)"
+		).execute(
+			&db
+		).await.unwrap();
+
+		sqlx::query("DELETE FROM security WHERE cik = '9999991'").execute(&db).await.unwrap();
+
+		let result = sqlx::query(
+			"INSERT INTO asset (name, type, sector, industry) VALUES ('Legacy Corp', 'security', 'Other', 'Other')"
+		).execute(
+			&db
+		).await.unwrap();
+
+		let legacy_id: u64 = result.last_insert_id();
+
+		sqlx::query("INSERT INTO security (asset_id, cik) VALUES (?, '9999991')").bind(legacy_id).execute(
+			&db
+		).await.unwrap();
+
+		prepare_database(&db).await.unwrap();
+
+		let (security_cik,): (Option<String>,) = sqlx::query_as("SELECT security_cik FROM asset WHERE id = ?").bind(
+			legacy_id
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(security_cik.as_deref(), Some("9999991"));
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&format!("Bearer {}", KEY)),
+			r#"{"cik":"9999991","name":"Legacy Corp","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), legacy_id, "a linked legacy asset is reused, not duplicated");
+
+		sqlx::query("DELETE FROM security WHERE cik = '9999991'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE id = ?").bind(legacy_id).execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn same_coingecko_id_returns_same_asset_and_updates_it()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'test-coin'").execute(&db).await.unwrap();
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"test-coin","name":"Test Coin","sector":"Layer 1","industry":"Stablecoin"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let first_id: u64 = asset_id_of(&body);
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"test-coin","name":"Test Coin 2","sector":"Not A Sector","industry":"Not An Industry"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), first_id, "same CoinGecko id must map to the same asset");
+
+		let (count, name, sector, industry, asset_type): (i64, String, String, String, String) = sqlx::query_as(
+			r#"
+				SELECT COUNT(*), MAX(name), MAX(sector), MAX(industry), MAX(type)
+				FROM asset
+				WHERE cryptocurrency_coingecko_id = 'test-coin'
+			"#
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(count, 1);
+		assert_eq!(name, "Test Coin 2");
+		assert_eq!(sector, "Other", "unknown sector falls back to Other");
+		assert_eq!(industry, "Decentralized Protocol", "unknown industry falls back to Decentralized Protocol");
+		assert_eq!(asset_type, "cryptocurrency");
+
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'test-coin'").execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn prepare_database_links_existing_cryptocurrency_assets()
+	{
+		let db: MySqlPool = test_db().await;
+
+		sqlx::query(
+			"CREATE TABLE IF NOT EXISTS cryptocurrency (asset_id INT NOT NULL, coingecko_id VARCHAR(255) PRIMARY KEY)"
+		).execute(
+			&db
+		).await.unwrap();
+
+		sqlx::query("DELETE FROM cryptocurrency WHERE coingecko_id = 'legacy-coin'").execute(&db).await.unwrap();
+
+		let result = sqlx::query(
+			r#"
+				INSERT INTO asset (name, type, sector, industry)
+				VALUES ('Legacy Coin', 'cryptocurrency', 'Other', 'Other')
+			"#
+		).execute(
+			&db
+		).await.unwrap();
+
+		let legacy_id: u64 = result.last_insert_id();
+
+		sqlx::query("INSERT INTO cryptocurrency (asset_id, coingecko_id) VALUES (?, 'legacy-coin')").bind(
+			legacy_id
+		).execute(
+			&db
+		).await.unwrap();
+
+		prepare_database(&db).await.unwrap();
+
+		let (status, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&format!("Bearer {}", KEY)),
+			r#"{"coingecko_id":"legacy-coin","name":"Legacy Coin","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), legacy_id, "a linked legacy asset is reused, not duplicated");
+
+		sqlx::query("DELETE FROM cryptocurrency WHERE coingecko_id = 'legacy-coin'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE id = ?").bind(legacy_id).execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn lookup_returns_asset_id_or_404()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999992'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'lookup-coin'").execute(&db).await.unwrap();
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999992","name":"Lookup Corp","sector":"Technology","industry":"Other"}"#,
+		).await;
+
+		let security_asset_id: u64 = asset_id_of(&body);
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"lookup-coin","name":"Lookup Coin","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let cryptocurrency_asset_id: u64 = asset_id_of(&body);
+
+		let (status, body) = get_asset(&db, "/asset/security/9999992", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), security_asset_id);
+
+		let (status, body) = get_asset(&db, "/asset/cryptocurrency/lookup-coin", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), cryptocurrency_asset_id);
+
+		assert_eq!(get_asset(&db, "/asset/security/9999993", Some(&authorization)).await.0, StatusCode::NOT_FOUND);
+		assert_eq!(
+			get_asset(&db, "/asset/cryptocurrency/no-such-coin", Some(&authorization)).await.0,
+			StatusCode::NOT_FOUND,
+		);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999992'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'lookup-coin'").execute(&db).await.unwrap();
+	}
+}
