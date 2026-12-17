@@ -1,0 +1,409 @@
+mod schema;
+
+use std::env;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::routing::post;
+use axum::Json;
+use axum::Router;
+use dotenvy::dotenv;
+use serde::Deserialize;
+use serde::Serialize;
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::MySqlPool;
+use tokio::net::TcpListener;
+
+
+#[derive(Clone)]
+struct AppState
+{
+	db: MySqlPool,
+
+	/// Other services send this as `Authorization: Bearer <key>`
+	service_key: String,
+}
+
+#[derive(Deserialize)]
+struct SecurityAssetRequest
+{
+	cik: String,
+	name: String,
+
+	/// Unknown sectors and industries are stored as "Other"
+	sector: String,
+	industry: String,
+}
+
+#[derive(Serialize)]
+struct SecurityAssetResponse
+{
+	asset_id: u64,
+}
+
+/**
+* Creates this service's tables (migrations run once each), seeds sectors and industries, and links existing security
+* assets to their CIK.
+*/
+async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Error>>
+{
+	sqlx::query(
+		r#"
+			CREATE TABLE IF NOT EXISTS asset_service_schema_migration (
+				name VARCHAR(255) NOT NULL PRIMARY KEY,
+				applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)
+		"#
+	).execute(
+		db
+	).await?;
+
+	let applied: Vec<(String,)> = sqlx::query_as("SELECT name FROM asset_service_schema_migration").fetch_all(
+		db
+	).await?;
+
+	for (name, statements) in schema::MIGRATIONS
+	{
+		if applied.iter().any(|(applied_name,)| applied_name == name)
+		{
+			continue;
+		}
+
+		println!("Applying migration {}..", name);
+
+		for statement in statements.iter()
+		{
+			sqlx::query(statement).execute(db).await.map_err(|e| format!("Migration {} failed: {}", name, e))?;
+		}
+
+		sqlx::query("INSERT INTO asset_service_schema_migration (name) VALUES (?)").bind(name).execute(db).await?;
+	}
+
+	for statement in schema::SEED
+	{
+		sqlx::query(statement).execute(db).await?;
+	}
+
+	// Assets created before this service only link to their CIK through security.asset_id
+	let (legacy_link_count,): (i64,) = sqlx::query_as(
+		r#"
+			SELECT COUNT(*)
+			FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = 'security' AND column_name = 'asset_id'
+		"#
+	).fetch_one(
+		db
+	).await?;
+
+	if legacy_link_count > 0
+	{
+		sqlx::query(
+			r#"
+				UPDATE asset
+				INNER JOIN security ON security.asset_id = asset.id
+				SET asset.security_cik = security.cik
+				WHERE asset.security_cik IS NULL
+			"#
+		).execute(
+			db
+		).await?;
+	}
+
+	Ok(())
+}
+
+/**
+* Creates the asset row for a security, or updates its name, sector and industry if one already exists for that CIK.
+* Calling it again with the same CIK returns the same asset id.
+*/
+async fn put_security_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(request): Json<SecurityAssetRequest>,
+) -> Result<Json<SecurityAssetResponse>, (StatusCode, String)>
+{
+	let expected_authorization: String = format!("Bearer {}", state.service_key);
+
+	let authorization: Option<&str> = headers.get("authorization").and_then(|v| v.to_str().ok());
+
+	if authorization != Some(expected_authorization.as_str())
+	{
+		return Err((StatusCode::UNAUTHORIZED, "Missing or wrong service key".to_string()));
+	}
+
+	if request.cik.is_empty() || request.cik.len() > 12 || !request.cik.chars().all(|c| c.is_ascii_digit())
+	{
+		return Err((StatusCode::BAD_REQUEST, "cik must be 1 to 12 digits".to_string()));
+	}
+
+	if request.name.trim().is_empty() || request.name.len() > 255
+	{
+		return Err((StatusCode::BAD_REQUEST, "name must be 1 to 255 characters".to_string()));
+	}
+
+	let result = sqlx::query(
+		r#"
+			INSERT INTO asset (security_cik, name, type, sector, industry)
+			VALUES (
+				?,
+				?,
+				'security',
+				COALESCE((SELECT s.sector FROM sector s WHERE s.sector = ?), 'Other'),
+				COALESCE((SELECT i.industry FROM industry i WHERE i.industry = ?), 'Other')
+			)
+			ON DUPLICATE KEY UPDATE
+				id = LAST_INSERT_ID(id),
+				name = VALUES(name),
+				sector = VALUES(sector),
+				industry = VALUES(industry)
+		"#
+	).bind(
+		&request.cik
+	).bind(
+		&request.name
+	).bind(
+		&request.sector
+	).bind(
+		&request.industry
+	).execute(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save asset: {}", e))
+	)?;
+
+	Ok(Json(SecurityAssetResponse { asset_id: result.last_insert_id() }))
+}
+
+fn app(state: AppState) -> Router
+{
+	Router::new().route("/health", get(|| async { "ok" })).route(
+		"/asset/security",
+		post(put_security_asset),
+	).with_state(
+		state
+	)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>>
+{
+	dotenv().ok();
+
+	let database_url: String = env::var("APP__DATABASE__URL").map_err(
+		|_| "APP__DATABASE__URL environment variable not set"
+	)?;
+
+	let service_key: String = env::var("APP__SERVICE_KEY").map_err(
+		|_| "APP__SERVICE_KEY environment variable not set"
+	)?;
+
+	let port: String = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+
+	let db: MySqlPool = MySqlPoolOptions::new().max_connections(5).acquire_timeout(Duration::from_secs(10)).connect(
+		&database_url
+	).await?;
+
+	prepare_database(&db).await?;
+
+	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
+	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
+	{
+		Ok(listener) => listener,
+		Err(_) => TcpListener::bind(format!("0.0.0.0:{}", port)).await?,
+	};
+
+	println!("asset-service listening on port {}", port);
+
+	axum::serve(listener, app(AppState { db, service_key })).await?;
+
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests
+{
+	use super::*;
+	use axum::body::Body;
+	use axum::http::Request;
+	use tower::ServiceExt;
+
+
+	const KEY: &str = "test-key";
+
+	async fn post_security_asset(db: &MySqlPool, authorization: Option<&str>, body: &str) -> (StatusCode, String)
+	{
+		let mut request = Request::builder().method("POST").uri("/asset/security").header(
+			"content-type",
+			"application/json",
+		);
+
+		if let Some(authorization) = authorization
+		{
+			request = request.header("authorization", authorization);
+		}
+
+		let response = app(AppState { db: db.clone(), service_key: KEY.to_string() }).oneshot(
+			request.body(Body::from(body.to_string())).unwrap()
+		).await.unwrap();
+
+		let status: StatusCode = response.status();
+
+		let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+		(status, String::from_utf8(bytes.to_vec()).unwrap())
+	}
+
+	fn lazy_db() -> MySqlPool
+	{
+		MySqlPoolOptions::new().connect_lazy("mysql://nobody@127.0.0.1:1/none").unwrap()
+	}
+
+	async fn test_db() -> MySqlPool
+	{
+		dotenv().ok();
+
+		let db: MySqlPool = MySqlPool::connect(&env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
+
+		prepare_database(&db).await.unwrap();
+
+		db
+	}
+
+	fn asset_id_of(body: &str) -> u64
+	{
+		serde_json::from_str::<serde_json::Value>(body).unwrap()["asset_id"].as_u64().unwrap()
+	}
+
+	#[tokio::test]
+	async fn rejects_missing_or_wrong_key()
+	{
+		let body: &str = r#"{"cik":"320193","name":"Apple","sector":"Technology","industry":"Consumer Electronics"}"#;
+
+		assert_eq!(post_security_asset(&lazy_db(), None, body).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(post_security_asset(&lazy_db(), Some("Bearer wrong"), body).await.0, StatusCode::UNAUTHORIZED);
+	}
+
+	#[tokio::test]
+	async fn rejects_bad_cik_and_name()
+	{
+		let authorization: String = format!("Bearer {}", KEY);
+
+		for body in [
+			r#"{"cik":"","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"12a4","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"1234567890123","name":"A","sector":"Other","industry":"Other"}"#,
+			r#"{"cik":"1234","name":"  ","sector":"Other","industry":"Other"}"#,
+		]
+		{
+			assert_eq!(
+				post_security_asset(&lazy_db(), Some(&authorization), body).await.0,
+				StatusCode::BAD_REQUEST,
+				"{}",
+				body,
+			);
+		}
+	}
+
+	/**
+	* DB tests need APP__DATABASE__URL pointing at a scratch database. Run with:
+	* cargo test -- --ignored --test-threads=1
+	*/
+	#[tokio::test]
+	#[ignore]
+	async fn same_cik_returns_same_asset_and_updates_it()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999990'").execute(&db).await.unwrap();
+
+		let (status, body) = post_security_asset(
+			&db,
+			Some(&authorization),
+			r#"{"cik":"9999990","name":"Test Corp","sector":"Technology","industry":"Consumer Electronics"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let first_id: u64 = asset_id_of(&body);
+
+		let (status, body) = post_security_asset(
+			&db,
+			Some(&authorization),
+			r#"{"cik":"9999990","name":"Test Corp 2","sector":"Energy","industry":"Not A Real Industry"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), first_id, "same CIK must map to the same asset");
+
+		let (count, name, sector, industry, asset_type): (i64, String, String, String, String) = sqlx::query_as(
+			r#"
+				SELECT COUNT(*), MAX(name), MAX(sector), MAX(industry), MAX(type)
+				FROM asset
+				WHERE security_cik = '9999990'
+			"#
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(count, 1);
+		assert_eq!(name, "Test Corp 2");
+		assert_eq!(sector, "Energy");
+		assert_eq!(industry, "Other", "unknown industry falls back to Other");
+		assert_eq!(asset_type, "security");
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999990'").execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn prepare_database_links_existing_security_assets()
+	{
+		let db: MySqlPool = test_db().await;
+
+		sqlx::query(
+			"CREATE TABLE IF NOT EXISTS security (asset_id INT NOT NULL, cik VARCHAR(12) NOT NULL PRIMARY KEY)"
+		).execute(
+			&db
+		).await.unwrap();
+
+		sqlx::query("DELETE FROM security WHERE cik = '9999991'").execute(&db).await.unwrap();
+
+		let result = sqlx::query(
+			"INSERT INTO asset (name, type, sector, industry) VALUES ('Legacy Corp', 'security', 'Other', 'Other')"
+		).execute(
+			&db
+		).await.unwrap();
+
+		let legacy_id: u64 = result.last_insert_id();
+
+		sqlx::query("INSERT INTO security (asset_id, cik) VALUES (?, '9999991')").bind(legacy_id).execute(
+			&db
+		).await.unwrap();
+
+		prepare_database(&db).await.unwrap();
+
+		let (security_cik,): (Option<String>,) = sqlx::query_as("SELECT security_cik FROM asset WHERE id = ?").bind(
+			legacy_id
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(security_cik.as_deref(), Some("9999991"));
+
+		let (status, body) = post_security_asset(
+			&db,
+			Some(&format!("Bearer {}", KEY)),
+			r#"{"cik":"9999991","name":"Legacy Corp","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), legacy_id, "a linked legacy asset is reused, not duplicated");
+
+		sqlx::query("DELETE FROM security WHERE cik = '9999991'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE id = ?").bind(legacy_id).execute(&db).await.unwrap();
+	}
+}
