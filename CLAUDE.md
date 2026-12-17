@@ -1,7 +1,8 @@
 # What this service owns
 
 service-asset owns the `asset`, `sector` and `industry` tables in the shared yield_sync_v1 database. No other service
-creates or alters them. Other services ask this one for asset rows over HTTP (`/asset/security`, `/asset/cryptocurrency`).
+creates or alters them. Other services ask this one for asset rows over HTTP (`/asset/security`,
+`/asset/cryptocurrency`).
 
 - Change these tables only by adding a new numbered migration in `src/schema.rs`; never edit one that has been
   deployed. Migrations are recorded in `service_asset_schema_migration`.
