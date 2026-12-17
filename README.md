@@ -9,8 +9,8 @@ to these tables; they ask this service instead.
    Every statement in `0001_initial_tables` is `IF NOT EXISTS`, so on a database that already has these tables it
    changes nothing.
 2. Seeds sectors and industries (`INSERT IGNORE`, so existing rows stay).
-3. Links assets created before this service to their CIK, using `security.asset_id`. This step stops doing anything
-   once `security` no longer has an `asset_id` column.
+3. Links assets created before this service to their CIK (through `security.asset_id`) and their CoinGecko id
+   (through `cryptocurrency.asset_id`). Each step stops doing anything once that `asset_id` column is gone.
 
 ## API
 
@@ -32,6 +32,18 @@ Calling it again with the same CIK returns the same `asset_id`, so it's safe to 
 A sector or industry that isn't in the `sector` / `industry` tables is stored as `Other`.
 
 Response: `{ "asset_id": 1 }`
+
+### `POST /asset/cryptocurrency`
+
+Same as above, keyed on the CoinGecko id.
+
+```json
+{ "coingecko_id": "bitcoin", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other" }
+```
+
+An unknown sector is stored as `Other`, an unknown industry as `Decentralized Protocol`.
+
+Response: `{ "asset_id": 3 }`
 
 ## Configuration
 

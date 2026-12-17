@@ -37,6 +37,17 @@ pub static MIGRATIONS: &[(&str, &[&str])] = &[
 			"#,
 		],
 	),
+	(
+		"0003_add_cryptocurrency_coingecko_id_to_asset",
+		&[
+			r#"
+				ALTER TABLE asset
+					ADD COLUMN cryptocurrency_coingecko_id VARCHAR(255) NULL DEFAULT NULL,
+					ADD UNIQUE KEY unique_cryptocurrency_coingecko_id (cryptocurrency_coingecko_id)
+				;
+			"#,
+		],
+	),
 ];
 
 /**
