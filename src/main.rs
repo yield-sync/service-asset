@@ -3,6 +3,7 @@ mod schema;
 use std::env;
 use std::time::Duration;
 
+use axum::extract::Path;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -275,6 +276,56 @@ async fn put_cryptocurrency_asset(
 	Ok(Json(AssetResponse { asset_id: result.last_insert_id() }))
 }
 
+/**
+* Looks up the asset id for a security by its CIK (used by candle-service). 404 if this service has no asset for it.
+*/
+async fn get_security_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(cik): Path<String>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE security_cik = ?").bind(cik).fetch_optional(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
+	)?;
+
+	match row
+	{
+		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
+		None => Err((StatusCode::NOT_FOUND, "No asset for that CIK".to_string())),
+	}
+}
+
+/**
+* Looks up the asset id for a cryptocurrency by its CoinGecko id. 404 if this service has no asset for it.
+*/
+async fn get_cryptocurrency_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(coingecko_id): Path<String>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE cryptocurrency_coingecko_id = ?").bind(
+		coingecko_id
+	).fetch_optional(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
+	)?;
+
+	match row
+	{
+		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
+		None => Err((StatusCode::NOT_FOUND, "No asset for that CoinGecko id".to_string())),
+	}
+}
+
 fn app(state: AppState) -> Router
 {
 	Router::new().route("/health", get(|| async { "ok" })).route(
@@ -283,6 +334,12 @@ fn app(state: AppState) -> Router
 	).route(
 		"/asset/cryptocurrency",
 		post(put_cryptocurrency_asset),
+	).route(
+		"/asset/security/:cik",
+		get(get_security_asset),
+	).route(
+		"/asset/cryptocurrency/:coingecko_id",
+		get(get_cryptocurrency_asset),
 	).with_state(
 		state
 	)
@@ -357,6 +414,26 @@ mod tests
 		(status, String::from_utf8(bytes.to_vec()).unwrap())
 	}
 
+	async fn get_asset(db: &MySqlPool, uri: &str, authorization: Option<&str>) -> (StatusCode, String)
+	{
+		let mut request = Request::builder().method("GET").uri(uri);
+
+		if let Some(authorization) = authorization
+		{
+			request = request.header("authorization", authorization);
+		}
+
+		let response = app(AppState { db: db.clone(), service_key: KEY.to_string() }).oneshot(
+			request.body(Body::empty()).unwrap()
+		).await.unwrap();
+
+		let status: StatusCode = response.status();
+
+		let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+		(status, String::from_utf8(bytes.to_vec()).unwrap())
+	}
+
 	fn lazy_db() -> MySqlPool
 	{
 		MySqlPoolOptions::new().connect_lazy("mysql://nobody@127.0.0.1:1/none").unwrap()
@@ -392,6 +469,8 @@ mod tests
 		let body: &str = r#"{"coingecko_id":"bitcoin","name":"Bitcoin","sector":"Layer 1","industry":"Other"}"#;
 
 		assert_eq!(post_asset(&lazy_db(), "/asset/cryptocurrency", None, body).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/cryptocurrency/bitcoin", None).await.0, StatusCode::UNAUTHORIZED);
 	}
 
 	#[tokio::test]
@@ -625,5 +704,53 @@ mod tests
 
 		sqlx::query("DELETE FROM cryptocurrency WHERE coingecko_id = 'legacy-coin'").execute(&db).await.unwrap();
 		sqlx::query("DELETE FROM asset WHERE id = ?").bind(legacy_id).execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn lookup_returns_asset_id_or_404()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999992'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'lookup-coin'").execute(&db).await.unwrap();
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999992","name":"Lookup Corp","sector":"Technology","industry":"Other"}"#,
+		).await;
+
+		let security_asset_id: u64 = asset_id_of(&body);
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"lookup-coin","name":"Lookup Coin","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let cryptocurrency_asset_id: u64 = asset_id_of(&body);
+
+		let (status, body) = get_asset(&db, "/asset/security/9999992", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), security_asset_id);
+
+		let (status, body) = get_asset(&db, "/asset/cryptocurrency/lookup-coin", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+		assert_eq!(asset_id_of(&body), cryptocurrency_asset_id);
+
+		assert_eq!(get_asset(&db, "/asset/security/9999993", Some(&authorization)).await.0, StatusCode::NOT_FOUND);
+		assert_eq!(
+			get_asset(&db, "/asset/cryptocurrency/no-such-coin", Some(&authorization)).await.0,
+			StatusCode::NOT_FOUND,
+		);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999992'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'lookup-coin'").execute(&db).await.unwrap();
 	}
 }
