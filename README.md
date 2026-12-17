@@ -45,6 +45,11 @@ An unknown sector is stored as `Other`, an unknown industry as `Decentralized Pr
 
 Response: `{ "asset_id": 3 }`
 
+### `GET /asset/security`
+
+Every security's CIK and asset id: `[{ "cik": "320193", "asset_id": 1 }, ...]`. service-candle loads this once per
+ticker-map reload instead of asking per stock.
+
 ### `GET /asset/security/{cik}` and `GET /asset/cryptocurrency/{coingecko_id}`
 
 Look up an existing asset's id (candle-service uses these). Response: `{ "asset_id": 1 }`, or 404 if there's no asset
