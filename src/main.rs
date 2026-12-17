@@ -56,6 +56,13 @@ struct AssetResponse
 	asset_id: u64,
 }
 
+#[derive(Serialize, sqlx::FromRow)]
+struct SecurityAsset
+{
+	cik: String,
+	asset_id: i32,
+}
+
 /**
 * Creates this service's tables (migrations run once each), seeds sectors and industries, and links existing security
 * and cryptocurrency assets to their CIK / CoinGecko id.
@@ -277,6 +284,27 @@ async fn put_cryptocurrency_asset(
 }
 
 /**
+* Every security's CIK and asset id, so service-candle can map its tickers in one call.
+*/
+async fn list_security_assets(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+) -> Result<Json<Vec<SecurityAsset>>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let rows: Vec<SecurityAsset> = sqlx::query_as(
+		"SELECT security_cik AS cik, id AS asset_id FROM asset WHERE security_cik IS NOT NULL ORDER BY security_cik"
+	).fetch_all(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read assets: {}", e))
+	)?;
+
+	Ok(Json(rows))
+}
+
+/**
 * Looks up the asset id for a security by its CIK (used by candle-service). 404 if this service has no asset for it.
 */
 async fn get_security_asset(
@@ -330,7 +358,7 @@ fn app(state: AppState) -> Router
 {
 	Router::new().route("/health", get(|| async { "ok" })).route(
 		"/asset/security",
-		post(put_security_asset),
+		get(list_security_assets).post(put_security_asset),
 	).route(
 		"/asset/cryptocurrency",
 		post(put_cryptocurrency_asset),
@@ -470,6 +498,7 @@ mod tests
 
 		assert_eq!(post_asset(&lazy_db(), "/asset/cryptocurrency", None, body).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/security", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/cryptocurrency/bitcoin", None).await.0, StatusCode::UNAUTHORIZED);
 	}
 
@@ -745,6 +774,23 @@ mod tests
 		assert_eq!(asset_id_of(&body), cryptocurrency_asset_id);
 
 		assert_eq!(get_asset(&db, "/asset/security/9999993", Some(&authorization)).await.0, StatusCode::NOT_FOUND);
+
+		let (status, body) = get_asset(&db, "/asset/security", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+		assert!(
+			list.as_array().unwrap().iter().any(
+				|row| row["cik"] == "9999992" && row["asset_id"].as_u64() == Some(security_asset_id)
+			),
+			"the list includes the security just created",
+		);
+		assert!(
+			list.as_array().unwrap().iter().all(|row| row["cik"] != "lookup-coin"),
+			"coins aren't in the security list",
+		);
 		assert_eq!(
 			get_asset(&db, "/asset/cryptocurrency/no-such-coin", Some(&authorization)).await.0,
 			StatusCode::NOT_FOUND,
