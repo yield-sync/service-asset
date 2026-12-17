@@ -64,7 +64,7 @@ async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Erro
 {
 	sqlx::query(
 		r#"
-			CREATE TABLE IF NOT EXISTS asset_service_schema_migration (
+			CREATE TABLE IF NOT EXISTS service_asset_schema_migration (
 				name VARCHAR(255) NOT NULL PRIMARY KEY,
 				applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)
@@ -73,7 +73,7 @@ async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Erro
 		db
 	).await?;
 
-	let applied: Vec<(String,)> = sqlx::query_as("SELECT name FROM asset_service_schema_migration").fetch_all(
+	let applied: Vec<(String,)> = sqlx::query_as("SELECT name FROM service_asset_schema_migration").fetch_all(
 		db
 	).await?;
 
@@ -91,7 +91,7 @@ async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Erro
 			sqlx::query(statement).execute(db).await.map_err(|e| format!("Migration {} failed: {}", name, e))?;
 		}
 
-		sqlx::query("INSERT INTO asset_service_schema_migration (name) VALUES (?)").bind(name).execute(db).await?;
+		sqlx::query("INSERT INTO service_asset_schema_migration (name) VALUES (?)").bind(name).execute(db).await?;
 	}
 
 	for statement in schema::SEED
@@ -373,7 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 		Err(_) => TcpListener::bind(format!("0.0.0.0:{}", port)).await?,
 	};
 
-	println!("asset-service listening on port {}", port);
+	println!("service-asset listening on port {}", port);
 
 	axum::serve(listener, app(AppState { db, service_key })).await?;
 

@@ -1,5 +1,5 @@
 [package]
-name = "asset-service"
+name = "service-asset"
 version = "0.1.0"
 edition = "2021"
 description = "Owns the asset, sector and industry tables"

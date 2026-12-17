@@ -1,11 +1,11 @@
-# asset-service
+# service-asset
 
 Owns the `asset`, `sector` and `industry` tables in the shared `yield_sync_v1` database. Other services don't write
 to these tables; they ask this service instead.
 
 ## What it does on start
 
-1. Runs its migrations (`src/schema.rs`) that haven't run yet, recorded in `asset_service_schema_migration`.
+1. Runs its migrations (`src/schema.rs`) that haven't run yet, recorded in `service_asset_schema_migration`.
    Every statement in `0001_initial_tables` is `IF NOT EXISTS`, so on a database that already has these tables it
    changes nothing.
 2. Seeds sectors and industries (`INSERT IGNORE`, so existing rows stay).
