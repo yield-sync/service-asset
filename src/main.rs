@@ -305,7 +305,8 @@ async fn list_security_assets(
 }
 
 /**
-* Looks up the asset id for a security by its CIK (used by candle-service). 404 if this service has no asset for it.
+* Looks up the asset id for a security by its CIK. The CIK matches with or without leading zeros ("320193" and
+* "0000320193" are the same company). 404 if this service has no asset for it.
 */
 async fn get_security_asset(
 	State(state): State<AppState>,
@@ -315,7 +316,24 @@ async fn get_security_asset(
 {
 	authorize(&state, &headers)?;
 
-	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE security_cik = ?").bind(cik).fetch_optional(
+	if cik.is_empty() || cik.len() > 12 || !cik.chars().all(|c| c.is_ascii_digit())
+	{
+		return Err((StatusCode::BAD_REQUEST, "cik must be 1 to 12 digits".to_string()));
+	}
+
+	let unpadded: &str = match cik.trim_start_matches('0')
+	{
+		"" => "0",
+		trimmed => trimmed,
+	};
+
+	let padded: String = format!("{:0>10}", unpadded);
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE security_cik IN (?, ?) LIMIT 1").bind(
+		unpadded
+	).bind(
+		&padded
+	).fetch_optional(
 		&state.db
 	).await.map_err(
 		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
@@ -325,6 +343,30 @@ async fn get_security_asset(
 	{
 		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
 		None => Err((StatusCode::NOT_FOUND, "No asset for that CIK".to_string())),
+	}
+}
+
+/**
+* Checks an asset id exists (service-portfolio, when a position is added by asset id). 404 if it doesn't.
+*/
+async fn get_asset_by_id(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(asset_id): Path<i32>,
+) -> Result<Json<AssetResponse>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM asset WHERE id = ?").bind(asset_id).fetch_optional(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read asset: {}", e))
+	)?;
+
+	match row
+	{
+		Some((asset_id,)) => Ok(Json(AssetResponse { asset_id: asset_id as u64 })),
+		None => Err((StatusCode::NOT_FOUND, "No asset with that id".to_string())),
 	}
 }
 
@@ -368,6 +410,9 @@ fn app(state: AppState) -> Router
 	).route(
 		"/asset/cryptocurrency/:coingecko_id",
 		get(get_cryptocurrency_asset),
+	).route(
+		"/asset/:asset_id",
+		get(get_asset_by_id),
 	).with_state(
 		state
 	)
@@ -733,6 +778,89 @@ mod tests
 
 		sqlx::query("DELETE FROM cryptocurrency WHERE coingecko_id = 'legacy-coin'").execute(&db).await.unwrap();
 		sqlx::query("DELETE FROM asset WHERE id = ?").bind(legacy_id).execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn rejects_bad_lookup_input()
+	{
+		let authorization: String = format!("Bearer {}", KEY);
+
+		assert_eq!(get_asset(&lazy_db(), "/asset/1", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(get_asset(&lazy_db(), "/asset/abc", Some(&authorization)).await.0, StatusCode::BAD_REQUEST);
+		assert_eq!(
+			get_asset(&lazy_db(), "/asset/security/12a4", Some(&authorization)).await.0,
+			StatusCode::BAD_REQUEST,
+		);
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn lookup_by_cik_ignores_leading_zeros()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik IN ('9999994', '0009999995')").execute(&db).await.unwrap();
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999994","name":"Unpadded Corp","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let unpadded_id: u64 = asset_id_of(&body);
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"0009999995","name":"Padded Corp","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let padded_id: u64 = asset_id_of(&body);
+
+		let (status, body) = get_asset(&db, "/asset/security/0009999994", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(asset_id_of(&body), unpadded_id);
+
+		let (status, body) = get_asset(&db, "/asset/security/9999995", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(asset_id_of(&body), padded_id);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik IN ('9999994', '0009999995')").execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn lookup_by_asset_id_returns_it_or_404()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999996'").execute(&db).await.unwrap();
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999996","name":"Id Lookup Corp","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let asset_id: u64 = asset_id_of(&body);
+
+		let (status, body) = get_asset(&db, &format!("/asset/{}", asset_id), Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(asset_id_of(&body), asset_id);
+		assert_eq!(get_asset(&db, "/asset/2000000000", Some(&authorization)).await.0, StatusCode::NOT_FOUND);
+
+		// The fixed routes still win over /asset/:id
+		assert_eq!(get_asset(&db, "/asset/security", Some(&authorization)).await.0, StatusCode::OK);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999996'").execute(&db).await.unwrap();
 	}
 
 	#[tokio::test]
