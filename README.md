@@ -21,10 +21,12 @@ The code that actually creates each service's tables is its migrations file.
 
 ## What it does on start
 
-1. Runs its migrations (`src/schema.rs`) that haven't run yet, recorded in `service_asset_schema_migration`.
-   Every statement in `0001_initial_tables` is `IF NOT EXISTS`, so on a database that already has these tables it
-   changes nothing.
-2. Seeds sectors and industries (`INSERT IGNORE`, so existing rows stay).
+`database_schema::prepare` (`src/database_schema/mod.rs`):
+
+1. Runs its migrations (`src/database_schema/migration.rs`) that haven't run yet, recorded in
+   `service_asset_schema_migration`. Every statement in `0001_initial_tables` is `IF NOT EXISTS`, so on a database
+   that already has these tables it changes nothing.
+2. Seeds sectors and industries (`src/database_schema/seed.rs`, `INSERT IGNORE`, so existing rows stay).
 3. Links assets created before this service to their CIK (through `security.asset_id`) and their CoinGecko id
    (through `cryptocurrency.asset_id`). Each step stops doing anything once that `asset_id` column is gone.
 

@@ -4,8 +4,8 @@ service-asset owns the `asset`, `sector` and `industry` tables in the shared yie
 creates or alters them. Other services ask this one for asset rows over HTTP (`/asset/security`,
 `/asset/cryptocurrency`).
 
-- Change these tables only by adding a new numbered migration in `src/schema.rs`; never edit one that has been
-  deployed. Migrations are recorded in `service_asset_schema_migration`.
+- Change these tables only by adding a new numbered migration in `src/database_schema/migration.rs`; never edit one
+  that has been deployed. Migrations are recorded in `service_asset_schema_migration`.
 - `asset` is never dropped: positions and candles point at it.
 
 # Yield Sync services

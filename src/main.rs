@@ -1,4 +1,4 @@
-mod schema;
+mod database_schema;
 
 use std::env;
 use std::time::Duration;
@@ -519,7 +519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 		&database_url
 	).await?;
 
-	prepare_database(&db).await?;
+	database_schema::prepare(&db).await?;
 
 	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
 	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
@@ -600,7 +600,7 @@ mod tests
 
 		let db: MySqlPool = MySqlPool::connect(&env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		db
 	}
@@ -807,7 +807,7 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
-	async fn prepare_database_links_existing_security_assets()
+	async fn prepare_links_existing_security_assets()
 	{
 		let db: MySqlPool = test_db().await;
 
@@ -831,7 +831,7 @@ mod tests
 			&db
 		).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		let (security_cik,): (Option<String>,) = sqlx::query_as("SELECT security_cik FROM asset WHERE id = ?").bind(
 			legacy_id
@@ -906,7 +906,7 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
-	async fn prepare_database_links_existing_cryptocurrency_assets()
+	async fn prepare_links_existing_cryptocurrency_assets()
 	{
 		let db: MySqlPool = test_db().await;
 
@@ -935,7 +935,7 @@ mod tests
 			&db
 		).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		let (status, body) = post_asset(
 			&db,
