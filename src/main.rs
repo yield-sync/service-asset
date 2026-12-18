@@ -1,4 +1,4 @@
-mod schema;
+mod database_schema;
 
 use std::env;
 use std::time::Duration;
@@ -61,102 +61,6 @@ struct SecurityAsset
 {
 	cik: String,
 	asset_id: i32,
-}
-
-/**
-* Creates this service's tables (migrations run once each), seeds sectors and industries, and links existing security
-* and cryptocurrency assets to their CIK / CoinGecko id.
-*/
-async fn prepare_database(db: &MySqlPool) -> Result<(), Box<dyn std::error::Error>>
-{
-	sqlx::query(
-		r#"
-			CREATE TABLE IF NOT EXISTS service_asset_schema_migration (
-				name VARCHAR(255) NOT NULL PRIMARY KEY,
-				applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-			)
-		"#
-	).execute(
-		db
-	).await?;
-
-	let applied: Vec<(String,)> = sqlx::query_as("SELECT name FROM service_asset_schema_migration").fetch_all(
-		db
-	).await?;
-
-	for (name, statements) in schema::MIGRATIONS
-	{
-		if applied.iter().any(|(applied_name,)| applied_name == name)
-		{
-			continue;
-		}
-
-		println!("Applying migration {}..", name);
-
-		for statement in statements.iter()
-		{
-			sqlx::query(statement).execute(db).await.map_err(|e| format!("Migration {} failed: {}", name, e))?;
-		}
-
-		sqlx::query("INSERT INTO service_asset_schema_migration (name) VALUES (?)").bind(name).execute(db).await?;
-	}
-
-	for statement in schema::SEED
-	{
-		sqlx::query(statement).execute(db).await?;
-	}
-
-	// Assets created before this service only link to their CIK through security.asset_id
-	let (legacy_link_count,): (i64,) = sqlx::query_as(
-		r#"
-			SELECT COUNT(*)
-			FROM information_schema.columns
-			WHERE table_schema = DATABASE() AND table_name = 'security' AND column_name = 'asset_id'
-		"#
-	).fetch_one(
-		db
-	).await?;
-
-	if legacy_link_count > 0
-	{
-		sqlx::query(
-			r#"
-				UPDATE asset
-				INNER JOIN security ON security.asset_id = asset.id
-				SET asset.security_cik = security.cik
-				WHERE asset.security_cik IS NULL
-			"#
-		).execute(
-			db
-		).await?;
-	}
-
-	// Same for cryptocurrencies, through cryptocurrency.asset_id
-	let (legacy_cryptocurrency_link_count,): (i64,) = sqlx::query_as(
-		r#"
-			SELECT COUNT(*)
-			FROM information_schema.columns
-			WHERE table_schema = DATABASE() AND table_name = 'cryptocurrency' AND column_name = 'asset_id'
-		"#
-	).fetch_one(
-		db
-	).await?;
-
-	if legacy_cryptocurrency_link_count > 0
-	{
-		sqlx::query(
-			r#"
-				UPDATE asset
-				INNER JOIN cryptocurrency ON cryptocurrency.asset_id = asset.id
-				SET asset.cryptocurrency_coingecko_id = cryptocurrency.coingecko_id
-				WHERE asset.cryptocurrency_coingecko_id IS NULL
-			"#
-		).execute(
-			db
-		).await?;
-	}
-
-	Ok(())
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)>
@@ -437,7 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 		&database_url
 	).await?;
 
-	prepare_database(&db).await?;
+	database_schema::prepare(&db).await?;
 
 	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
 	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
@@ -518,7 +422,7 @@ mod tests
 
 		let db: MySqlPool = MySqlPool::connect(&env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		db
 	}
@@ -636,7 +540,7 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
-	async fn prepare_database_links_existing_security_assets()
+	async fn prepare_links_existing_security_assets()
 	{
 		let db: MySqlPool = test_db().await;
 
@@ -660,7 +564,7 @@ mod tests
 			&db
 		).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		let (security_cik,): (Option<String>,) = sqlx::query_as("SELECT security_cik FROM asset WHERE id = ?").bind(
 			legacy_id
@@ -735,7 +639,7 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
-	async fn prepare_database_links_existing_cryptocurrency_assets()
+	async fn prepare_links_existing_cryptocurrency_assets()
 	{
 		let db: MySqlPool = test_db().await;
 
@@ -764,7 +668,7 @@ mod tests
 			&db
 		).await.unwrap();
 
-		prepare_database(&db).await.unwrap();
+		database_schema::prepare(&db).await.unwrap();
 
 		let (status, body) = post_asset(
 			&db,
