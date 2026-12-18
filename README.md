@@ -68,8 +68,14 @@ ticker-map reload instead of asking per stock.
 
 ### `GET /asset/security/{cik}` and `GET /asset/cryptocurrency/{coingecko_id}`
 
-Look up an existing asset's id (candle-service uses these). Response: `{ "asset_id": 1 }`, or 404 if there's no asset
-for it.
+Look up an existing asset's id (service-candle and service-portfolio use these). Response: `{ "asset_id": 1 }`, or 404
+if there's no asset for it. The CIK matches with or without leading zeros (`320193` and `0000320193` find the same
+asset); a CIK that isn't 1 to 12 digits is a 400.
+
+### `GET /asset/{asset_id}`
+
+Checks an asset id exists (service-portfolio uses it when a position is added by asset id). Response:
+`{ "asset_id": 1 }`, or 404.
 
 ## Configuration
 
