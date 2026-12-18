@@ -63,6 +63,32 @@ struct SecurityAsset
 	asset_id: i32,
 }
 
+/// Most asset ids one batch lookup takes (a portfolio holds at most 150 positions)
+const MAX_BATCH_ASSET_IDS: usize = 500;
+
+#[derive(Deserialize)]
+struct AssetBatchRequest
+{
+	asset_ids: Vec<i32>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct AssetDetail
+{
+	asset_id: i32,
+	#[serde(rename = "type")]
+	asset_type: String,
+	name: String,
+	sector: String,
+	industry: String,
+
+	/// Securities only
+	cik: Option<String>,
+
+	/// Cryptocurrencies only
+	coingecko_id: Option<String>,
+}
+
 /**
 * Creates this service's tables (migrations run once each), seeds sectors and industries, and links existing security
 * and cryptocurrency assets to their CIK / CoinGecko id.
@@ -396,6 +422,59 @@ async fn get_cryptocurrency_asset(
 	}
 }
 
+/**
+* Every asset in `asset_ids` with its type, name, sector, industry and its CIK or CoinGecko id, so service-portfolio
+* can show a whole portfolio with one call. Ids with no asset are left out. Duplicates come back once.
+*/
+async fn get_asset_batch(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Json(request): Json<AssetBatchRequest>,
+) -> Result<Json<Vec<AssetDetail>>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	if request.asset_ids.len() > MAX_BATCH_ASSET_IDS
+	{
+		return Err((StatusCode::BAD_REQUEST, format!("At most {} asset_ids per request", MAX_BATCH_ASSET_IDS)));
+	}
+
+	if request.asset_ids.is_empty()
+	{
+		return Ok(Json(Vec::new()));
+	}
+
+	let asset_ids: String = serde_json::to_string(&request.asset_ids).map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to encode asset_ids: {}", e))
+	)?;
+
+	let rows: Vec<AssetDetail> = sqlx::query_as(
+		r#"
+			SELECT
+				a.id AS asset_id,
+				a.type AS asset_type,
+				a.name,
+				a.sector,
+				a.industry,
+				a.security_cik AS cik,
+				a.cryptocurrency_coingecko_id AS coingecko_id
+			FROM asset a
+			WHERE a.id IN (
+				SELECT requested.id FROM JSON_TABLE(?, '$[*]' COLUMNS (id INT PATH '$')) AS requested
+			)
+			ORDER BY a.id
+		"#
+	).bind(
+		asset_ids
+	).fetch_all(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read assets: {}", e))
+	)?;
+
+	Ok(Json(rows))
+}
+
 fn app(state: AppState) -> Router
 {
 	Router::new().route("/health", get(|| async { "ok" })).route(
@@ -404,6 +483,9 @@ fn app(state: AppState) -> Router
 	).route(
 		"/asset/cryptocurrency",
 		post(put_cryptocurrency_asset),
+	).route(
+		"/asset/batch",
+		post(get_asset_batch),
 	).route(
 		"/asset/security/:cik",
 		get(get_security_asset),
@@ -545,6 +627,95 @@ mod tests
 		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/security", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/cryptocurrency/bitcoin", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(
+			post_asset(&lazy_db(), "/asset/batch", None, r#"{"asset_ids":[1]}"#).await.0,
+			StatusCode::UNAUTHORIZED,
+		);
+	}
+
+	#[tokio::test]
+	async fn batch_rejects_too_many_ids_and_answers_empty_without_the_database()
+	{
+		let authorization: String = format!("Bearer {}", KEY);
+
+		let too_many: String = format!("{{\"asset_ids\":{:?}}}", (1..=501).collect::<Vec<i32>>());
+
+		assert_eq!(
+			post_asset(&lazy_db(), "/asset/batch", Some(&authorization), &too_many).await.0,
+			StatusCode::BAD_REQUEST,
+		);
+
+		let (status, body) = post_asset(&lazy_db(), "/asset/batch", Some(&authorization), r#"{"asset_ids":[]}"#).await;
+
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(body, "[]");
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn batch_returns_details_for_known_ids_only()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999997'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'batch-coin'").execute(&db).await.unwrap();
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/security",
+			Some(&authorization),
+			r#"{"cik":"9999997","name":"Batch Corp","sector":"Technology","industry":"Semiconductors"}"#,
+		).await;
+
+		let security_asset_id: u64 = asset_id_of(&body);
+
+		let (_, body) = post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"batch-coin","name":"Batch Coin","sector":"Layer 1","industry":"Other"}"#,
+		).await;
+
+		let cryptocurrency_asset_id: u64 = asset_id_of(&body);
+
+		let request: String = format!(
+			"{{\"asset_ids\":[{}, {}, {}, 2000000000]}}",
+			security_asset_id,
+			cryptocurrency_asset_id,
+			security_asset_id,
+		);
+
+		let (status, body) = post_asset(&db, "/asset/batch", Some(&authorization), &request).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+
+		assert_eq!(rows.len(), 2, "a duplicate id comes back once and an unknown id is left out: {}", body);
+
+		let security: &serde_json::Value = rows.iter().find(
+			|row| row["asset_id"].as_u64() == Some(security_asset_id)
+		).unwrap();
+
+		assert_eq!(security["type"], "security");
+		assert_eq!(security["name"], "Batch Corp");
+		assert_eq!(security["sector"], "Technology");
+		assert_eq!(security["industry"], "Semiconductors");
+		assert_eq!(security["cik"], "9999997");
+		assert!(security["coingecko_id"].is_null());
+
+		let cryptocurrency: &serde_json::Value = rows.iter().find(
+			|row| row["asset_id"].as_u64() == Some(cryptocurrency_asset_id)
+		).unwrap();
+
+		assert_eq!(cryptocurrency["type"], "cryptocurrency");
+		assert_eq!(cryptocurrency["name"], "Batch Coin");
+		assert_eq!(cryptocurrency["coingecko_id"], "batch-coin");
+		assert!(cryptocurrency["cik"].is_null());
+
+		sqlx::query("DELETE FROM asset WHERE security_cik = '9999997'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'batch-coin'").execute(&db).await.unwrap();
 	}
 
 	#[tokio::test]

@@ -14,7 +14,7 @@ tables, listed here. It can read the others, but never changes them.
 | service-asset | `asset`, `sector`, `industry` |
 | service-security | `security`, `security_profile`, `security_exchange_ticker`, `security_estimated_earnings_and_revenue`, `filing`, the `filing_*` tables, `sec_filing_info`, `sec_submission_file_hash`, and the `v_asset_security`, `v_security_*` and `v_stock` views |
 | service-cryptocurrency | `cryptocurrency`, `cryptocurrency_platform`, `query_cryptocurrency`, the `v_asset_cryptocurrency` view and the `create_cryptocurrency` procedure |
-| service-portfolio | `portfolio`, `portfolio_allocation_sector`, `position`, its triggers and the `v_position_detail` view |
+| service-portfolio | `portfolio`, `portfolio_allocation_sector`, `position` and its triggers |
 | service-candle | `asset_candle` and the `v_candle_*` views |
 
 The code that actually creates each service's tables is its migrations file.
@@ -76,6 +76,21 @@ asset); a CIK that isn't 1 to 12 digits is a 400.
 
 Checks an asset id exists (service-portfolio uses it when a position is added by asset id). Response:
 `{ "asset_id": 1 }`, or 404.
+
+### `POST /asset/batch`
+
+Looks up many assets at once (service-portfolio uses it to show a portfolio). Body: `{ "asset_ids": [1, 2, 3] }`, at
+most 500. Response, one entry per asset found (unknown ids are left out, duplicates come back once):
+
+```json
+[
+	{ "asset_id": 1, "type": "security", "name": "Apple Inc.", "sector": "Technology", "industry": "Consumer Electronics", "cik": "320193", "coingecko_id": null },
+	{ "asset_id": 2, "type": "cryptocurrency", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other", "cik": null, "coingecko_id": "bitcoin" }
+]
+```
+
+`type` says which one it is: a security has a `cik` (ask service-security for its ticker and price), a cryptocurrency
+has a `coingecko_id` (ask service-cryptocurrency for its symbol). 400 if there are more than 500 ids.
 
 ## Configuration
 
