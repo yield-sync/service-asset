@@ -104,6 +104,9 @@ See `.env.example`.
 | `APP__SERVICE_KEY` | yes | Shared secret other services send as a Bearer token |
 | `PORT` | no | Defaults to `8080` |
 
+On start it creates the database in the URL (e.g. `yield_sync_v1`) if it doesn't exist yet, so the MySQL user needs
+`CREATE` permission on it.
+
 ## Tests
 
 ```sh
