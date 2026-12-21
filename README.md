@@ -86,13 +86,23 @@ most 500. Response, one entry per asset found (unknown ids are left out, duplica
 
 ```json
 [
-	{ "asset_id": 1, "type": "security", "name": "Apple Inc.", "sector": "Technology", "industry": "Consumer Electronics", "cik": "320193", "coingecko_id": null },
-	{ "asset_id": 2, "type": "cryptocurrency", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other", "cik": null, "coingecko_id": "bitcoin" }
+	{ "asset_id": 1, "type": "security", "name": "Apple Inc.", "sector": "Technology", "industry": "Consumer Electronics", "cik": "320193", "coingecko_id": null, "updated_at": "2026-12-20T21:04:00Z" },
+	{ "asset_id": 2, "type": "cryptocurrency", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other", "cik": null, "coingecko_id": "bitcoin", "updated_at": "2026-12-20T21:04:00Z" }
 ]
 ```
 
 `type` says which one it is: a security has a `cik` (ask service-security for its ticker and price), a cryptocurrency
-has a `coingecko_id` (ask service-cryptocurrency for its symbol). 400 if there are more than 500 ids.
+has a `coingecko_id` (ask service-cryptocurrency for its symbol). `updated_at` is when the asset row last changed, in
+UTC. 400 if there are more than 500 ids.
+
+### `DELETE /asset/cryptocurrency/{coingecko_id}`
+
+Deletes a cryptocurrency's asset (service-cryptocurrency uses it when an admin removes a coin). The database cascades
+it to the `cryptocurrency` row and to every position holding it. 204, or 404 if there's no asset for that CoinGecko id.
+
+### `GET /sector`
+
+Every sector name, alphabetically: `["Basic Materials", "Cash", ...]`. server's `/api/sector` returns this.
 
 ## Configuration
 
