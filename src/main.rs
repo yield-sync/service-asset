@@ -88,6 +88,9 @@ struct AssetDetail
 
 	/// Cryptocurrencies only
 	coingecko_id: Option<String>,
+
+	/// UTC, e.g. "2026-12-20T21:04:00Z"
+	updated_at: String,
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)>
@@ -362,7 +365,8 @@ async fn get_asset_batch(
 				a.sector,
 				a.industry,
 				a.security_cik AS cik,
-				a.cryptocurrency_coingecko_id AS coingecko_id
+				a.cryptocurrency_coingecko_id AS coingecko_id,
+				DATE_FORMAT(a.updated_at, '%Y-%m-%dT%H:%i:%sZ') AS updated_at
 			FROM asset a
 			WHERE a.id IN (
 				SELECT requested.id FROM JSON_TABLE(?, '$[*]' COLUMNS (id INT PATH '$')) AS requested
@@ -378,6 +382,51 @@ async fn get_asset_batch(
 	)?;
 
 	Ok(Json(rows))
+}
+
+/**
+* Deletes a cryptocurrency's asset row (service-cryptocurrency, when an admin removes a coin). The database cascades it
+* to the cryptocurrency row and to every position holding it. 404 if there is no asset for that CoinGecko id.
+*/
+async fn delete_cryptocurrency_asset(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(coingecko_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let result = sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = ?").bind(coingecko_id).execute(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to delete asset: {}", e))
+	)?;
+
+	if result.rows_affected() == 0
+	{
+		return Err((StatusCode::NOT_FOUND, "No asset for that CoinGecko id".to_string()));
+	}
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+/**
+* Every sector name, alphabetically (server's `/api/sector`).
+*/
+async fn list_sectors(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+) -> Result<Json<Vec<String>>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let rows: Vec<(String,)> = sqlx::query_as("SELECT sector FROM sector ORDER BY sector").fetch_all(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read sectors: {}", e))
+	)?;
+
+	Ok(Json(rows.into_iter().map(|(sector,)| sector).collect()))
 }
 
 fn app(state: AppState) -> Router
@@ -396,7 +445,10 @@ fn app(state: AppState) -> Router
 		get(get_security_asset),
 	).route(
 		"/asset/cryptocurrency/:coingecko_id",
-		get(get_cryptocurrency_asset),
+		get(get_cryptocurrency_asset).delete(delete_cryptocurrency_asset),
+	).route(
+		"/sector",
+		get(list_sectors),
 	).route(
 		"/asset/:asset_id",
 		get(get_asset_by_id),
@@ -480,7 +532,12 @@ mod tests
 
 	async fn get_asset(db: &MySqlPool, uri: &str, authorization: Option<&str>) -> (StatusCode, String)
 	{
-		let mut request = Request::builder().method("GET").uri(uri);
+		send(db, "GET", uri, authorization).await
+	}
+
+	async fn send(db: &MySqlPool, method: &str, uri: &str, authorization: Option<&str>) -> (StatusCode, String)
+	{
+		let mut request = Request::builder().method(method).uri(uri);
 
 		if let Some(authorization) = authorization
 		{
@@ -536,6 +593,11 @@ mod tests
 		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/security", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/cryptocurrency/bitcoin", None).await.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(
+			send(&lazy_db(), "DELETE", "/asset/cryptocurrency/bitcoin", None).await.0,
+			StatusCode::UNAUTHORIZED,
+		);
+		assert_eq!(get_asset(&lazy_db(), "/sector", None).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(
 			post_asset(&lazy_db(), "/asset/batch", None, r#"{"asset_ids":[1]}"#).await.0,
 			StatusCode::UNAUTHORIZED,
@@ -623,8 +685,66 @@ mod tests
 		assert_eq!(cryptocurrency["coingecko_id"], "batch-coin");
 		assert!(cryptocurrency["cik"].is_null());
 
+		let updated_at: &str = cryptocurrency["updated_at"].as_str().unwrap();
+
+		assert!(
+			updated_at.len() == 20 && updated_at.ends_with('Z') && updated_at.as_bytes()[10] == b'T',
+			"updated_at is a UTC timestamp like 2026-12-20T21:04:00Z: {}",
+			updated_at,
+		);
+
 		sqlx::query("DELETE FROM asset WHERE security_cik = '9999997'").execute(&db).await.unwrap();
 		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'batch-coin'").execute(&db).await.unwrap();
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn delete_cryptocurrency_removes_its_asset_or_answers_404()
+	{
+		let db: MySqlPool = test_db().await;
+		let authorization: String = format!("Bearer {}", KEY);
+
+		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'delete-coin'").execute(&db).await.unwrap();
+
+		post_asset(
+			&db,
+			"/asset/cryptocurrency",
+			Some(&authorization),
+			r#"{"coingecko_id":"delete-coin","name":"Delete Coin","sector":"Other","industry":"Other"}"#,
+		).await;
+
+		let (status, body) = send(&db, "DELETE", "/asset/cryptocurrency/delete-coin", Some(&authorization)).await;
+
+		assert_eq!(status, StatusCode::NO_CONTENT, "{}", body);
+		assert_eq!(
+			get_asset(&db, "/asset/cryptocurrency/delete-coin", Some(&authorization)).await.0,
+			StatusCode::NOT_FOUND,
+			"the asset is gone",
+		);
+		assert_eq!(
+			send(&db, "DELETE", "/asset/cryptocurrency/delete-coin", Some(&authorization)).await.0,
+			StatusCode::NOT_FOUND,
+			"deleting it again answers 404",
+		);
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn sectors_are_listed_alphabetically()
+	{
+		let db: MySqlPool = test_db().await;
+
+		let (status, body) = get_asset(&db, "/sector", Some(&format!("Bearer {}", KEY))).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let sectors: Vec<String> = serde_json::from_str(&body).unwrap();
+		let mut sorted: Vec<String> = sectors.clone();
+
+		sorted.sort();
+
+		assert!(sectors.contains(&"Technology".to_string()) && sectors.contains(&"Other".to_string()), "{}", body);
+		assert_eq!(sectors, sorted);
 	}
 
 	#[tokio::test]
