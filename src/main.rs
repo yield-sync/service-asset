@@ -1,8 +1,7 @@
+mod database;
 mod database_schema;
 
 use std::env;
-use std::str::FromStr;
-use std::time::Duration;
 
 use axum::extract::Path;
 use axum::extract::State;
@@ -15,9 +14,10 @@ use axum::Router;
 use dotenvy::dotenv;
 use serde::Deserialize;
 use serde::Serialize;
-use sqlx::mysql::{ MySqlConnectOptions, MySqlPoolOptions };
 use sqlx::MySqlPool;
 use tokio::net::TcpListener;
+
+use crate::database::database_connection::DatabaseConnection;
 
 
 #[derive(Clone)]
@@ -462,25 +462,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 {
 	dotenv().ok();
 
-	let database_url: String = env::var("APP__DATABASE__URL").map_err(
-		|_| "APP__DATABASE__URL environment variable not set"
-	)?;
-
 	let service_key: String = env::var("APP__SERVICE_KEY").map_err(
 		|_| "APP__SERVICE_KEY environment variable not set"
 	)?;
 
 	let port: String = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
 
-	let options: MySqlConnectOptions = MySqlConnectOptions::from_str(&database_url)?;
+	let db_connection: DatabaseConnection = DatabaseConnection::new().await?;
 
-	database_schema::create_database(&options).await?;
-
-	let db: MySqlPool = MySqlPoolOptions::new().max_connections(5).acquire_timeout(Duration::from_secs(10)).connect_with(
-		options
-	).await?;
-
-	database_schema::prepare(&db).await?;
+	db_connection.prepare().await?;
 
 	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
 	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
@@ -491,7 +481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 
 	println!("service-asset listening on port {}", port);
 
-	axum::serve(listener, app(AppState { db, service_key })).await?;
+	axum::serve(listener, app(AppState { db: db_connection.pool().clone(), service_key })).await?;
 
 	Ok(())
 }
@@ -500,6 +490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 mod tests
 {
 	use super::*;
+	use sqlx::mysql::MySqlPoolOptions;
 	use axum::body::Body;
 	use axum::http::Request;
 	use tower::ServiceExt;
