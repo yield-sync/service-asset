@@ -16,9 +16,6 @@ pub struct DatabaseConnection
 
 impl DatabaseConnection
 {
-	/**
-	* Creates the database named in APP__DATABASE__URL if it doesn't exist yet, then connects to it.
-	*/
 	pub async fn new() -> Result<Self, Box<dyn std::error::Error>>
 	{
 		let database_url: String = env::var("APP__DATABASE__URL").map_err(
@@ -39,9 +36,6 @@ impl DatabaseConnection
 
 		println!("Database connection established");
 
-		/*
-		* Creates this service's tables and seeds. See database_schema::prepare.
-		*/
 		database_schema::prepare(&pool).await?;
 
 		Ok(Self { pool })
