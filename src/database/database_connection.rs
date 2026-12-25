@@ -39,15 +39,12 @@ impl DatabaseConnection
 
 		println!("Database connection established");
 
-		Ok(Self { pool })
-	}
+		/*
+		* Creates this service's tables and seeds. See database_schema::prepare.
+		*/
+		database_schema::prepare(&pool).await?;
 
-	/**
-	* Creates this service's tables and seeds. See database_schema::prepare.
-	*/
-	pub async fn prepare(&self) -> Result<(), Box<dyn std::error::Error>>
-	{
-		database_schema::prepare(&self.pool).await
+		Ok(Self { pool })
 	}
 
 	pub fn pool(&self) -> &MySqlPool

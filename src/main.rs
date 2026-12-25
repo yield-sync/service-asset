@@ -470,8 +470,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>>
 
 	let db_connection: DatabaseConnection = DatabaseConnection::new().await?;
 
-	db_connection.prepare().await?;
-
 	// [::] so Railway's private network (IPv6) can reach it; 0.0.0.0 on machines without IPv6
 	let listener: TcpListener = match TcpListener::bind(format!("[::]:{}", port)).await
 	{
