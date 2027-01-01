@@ -225,6 +225,37 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
+	async fn every_industry_belongs_to_a_sector()
+	{
+		dotenvy::dotenv().ok();
+
+		let db: MySqlPool = MySqlPool::connect(&std::env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
+
+		prepare(&db).await.unwrap();
+
+		// As a row from before industries had sectors would look; the next start fixes it
+		sqlx::query("UPDATE industry SET sector = 'Other' WHERE industry = 'Semiconductors'").execute(&db).await.unwrap();
+
+		prepare(&db).await.unwrap();
+
+		let unassigned: Vec<(String,)> = sqlx::query_as(
+			"SELECT industry FROM industry WHERE sector = 'Other' ORDER BY industry"
+		).fetch_all(
+			&db
+		).await.unwrap();
+
+		let (sector,): (String,) = sqlx::query_as(
+			"SELECT sector FROM industry WHERE industry = 'Semiconductors'"
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(unassigned, vec![("Other".to_string(),)]);
+		assert_eq!(sector, "Technology");
+	}
+
+	#[tokio::test]
+	#[ignore]
 	async fn create_database_creates_a_missing_database()
 	{
 		dotenvy::dotenv().ok();
