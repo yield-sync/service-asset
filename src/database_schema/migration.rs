@@ -38,6 +38,68 @@ static M0003_ADD_CRYPTOCURRENCY_COINGECKO_ID_TO_ASSET: &[&str] = &[
 ];
 
 /**
+* One "DeFi" sector for crypto. The old crypto sectors become industries; they're deleted by a later migration, after
+* service-portfolio has moved its targets and overrides off them.
+*/
+static M0004_MERGE_CRYPTO_SECTORS_INTO_DEFI: &[&str] = &[
+	"INSERT IGNORE INTO sector (sector) VALUES ('DeFi');",
+	r#"
+		INSERT IGNORE INTO industry
+			(industry)
+		VALUES
+			('Decentralized Exchange'),
+			('Decentralized Exchange Derivatives'),
+			('Decentralized Infrastructure'),
+			('Decentralized Insurance'),
+			('Decentralized Lending'),
+			('Decentralized Macro'),
+			('Layer Bridge'),
+			('Layer 1'),
+			('Layer 2'),
+			('Liquid Staked Derivatives'),
+			('Oracle'),
+			('Synthetic Assets')
+		;
+	"#,
+	r#"
+		UPDATE asset
+		SET industry = sector
+		WHERE sector IN (
+			'Decentralized Exchange',
+			'Decentralized Exchange Derivatives',
+			'Decentralized Infrastructure',
+			'Decentralized Insurance',
+			'Decentralized Lending',
+			'Decentralized Macro',
+			'Layer Bridge',
+			'Layer 1',
+			'Layer 2',
+			'Liquid Staked Derivatives',
+			'Oracle',
+			'Synthetic Assets'
+		);
+	"#,
+	r#"
+		UPDATE asset
+		SET sector = 'DeFi'
+		WHERE sector IN (
+			'Decentralized Exchange',
+			'Decentralized Exchange Derivatives',
+			'Decentralized Infrastructure',
+			'Decentralized Insurance',
+			'Decentralized Lending',
+			'Decentralized Macro',
+			'Layer Bridge',
+			'Layer 1',
+			'Layer 2',
+			'Liquid Staked Derivatives',
+			'Oracle',
+			'Synthetic Assets'
+		) OR (type = 'cryptocurrency' AND sector = 'Other');
+	"#,
+];
+
+/**
 * Numbered migrations for the tables this service owns. Each runs once and is recorded in
 * service_asset_schema_migration. Never edit one that has been deployed; add a new one instead.
 */
@@ -45,4 +107,5 @@ pub static MIGRATIONS: &[(&str, &[&str])] = &[
 	("0001_initial_tables", M0001_INITIAL_TABLES),
 	("0002_add_security_cik_to_asset", M0002_ADD_SECURITY_CIK_TO_ASSET),
 	("0003_add_cryptocurrency_coingecko_id_to_asset", M0003_ADD_CRYPTOCURRENCY_COINGECKO_ID_TO_ASSET),
+	("0004_merge_crypto_sectors_into_defi", M0004_MERGE_CRYPTO_SECTORS_INTO_DEFI),
 ];

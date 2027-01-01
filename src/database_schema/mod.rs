@@ -133,6 +133,52 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
+	async fn crypto_sectors_are_merged_into_defi()
+	{
+		dotenvy::dotenv().ok();
+
+		let db: MySqlPool = MySqlPool::connect(&std::env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
+
+		prepare(&db).await.unwrap();
+
+		sqlx::query("DELETE FROM asset WHERE name LIKE 'Defi Merge Test%'").execute(&db).await.unwrap();
+
+		sqlx::query(
+			r#"
+				INSERT INTO asset (name, type, sector, industry)
+				VALUES
+					('Defi Merge Test A', 'cryptocurrency', 'Layer 1', 'Other'),
+					('Defi Merge Test B', 'cryptocurrency', 'Other', 'Stablecoin'),
+					('Defi Merge Test C', 'security', 'Other', 'Other')
+			"#
+		).execute(
+			&db
+		).await.unwrap();
+
+		let (_, statements) = migration::MIGRATIONS.iter().find(
+			|(name, _)| *name == "0004_merge_crypto_sectors_into_defi"
+		).unwrap();
+
+		for statement in statements.iter()
+		{
+			sqlx::query(statement).execute(&db).await.unwrap();
+		}
+
+		let rows: Vec<(String, String)> = sqlx::query_as(
+			"SELECT sector, industry FROM asset WHERE name LIKE 'Defi Merge Test%' ORDER BY name"
+		).fetch_all(
+			&db
+		).await.unwrap();
+
+		sqlx::query("DELETE FROM asset WHERE name LIKE 'Defi Merge Test%'").execute(&db).await.unwrap();
+
+		let expected: [(&str, &str); 3] = [("DeFi", "Layer 1"), ("DeFi", "Stablecoin"), ("Other", "Other")];
+
+		assert_eq!(rows.iter().map(|(s, i)| (s.as_str(), i.as_str())).collect::<Vec<_>>(), expected);
+	}
+
+	#[tokio::test]
+	#[ignore]
 	async fn create_database_creates_a_missing_database()
 	{
 		dotenvy::dotenv().ok();
