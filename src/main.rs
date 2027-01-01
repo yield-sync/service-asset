@@ -429,6 +429,25 @@ async fn list_sectors(
 	Ok(Json(rows.into_iter().map(|(sector,)| sector).collect()))
 }
 
+/**
+* Every industry name, alphabetically (server's `/api/industry`).
+*/
+async fn list_industries(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+) -> Result<Json<Vec<String>>, (StatusCode, String)>
+{
+	authorize(&state, &headers)?;
+
+	let rows: Vec<(String,)> = sqlx::query_as("SELECT industry FROM industry ORDER BY industry").fetch_all(
+		&state.db
+	).await.map_err(
+		|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read industries: {}", e))
+	)?;
+
+	Ok(Json(rows.into_iter().map(|(industry,)| industry).collect()))
+}
+
 fn app(state: AppState) -> Router
 {
 	Router::new().route("/health", get(|| async { "ok" })).route(
@@ -449,6 +468,9 @@ fn app(state: AppState) -> Router
 	).route(
 		"/sector",
 		get(list_sectors),
+	).route(
+		"/industry",
+		get(list_industries),
 	).route(
 		"/asset/:asset_id",
 		get(get_asset_by_id),
@@ -735,6 +757,24 @@ mod tests
 
 		assert!(sectors.contains(&"Technology".to_string()) && sectors.contains(&"Other".to_string()), "{}", body);
 		assert_eq!(sectors, sorted);
+	}
+
+	#[tokio::test]
+	#[ignore]
+	async fn industries_are_listed()
+	{
+		let db: MySqlPool = test_db().await;
+
+		let (status, body) = get_asset(&db, "/industry", Some(&format!("Bearer {}", KEY))).await;
+
+		assert_eq!(status, StatusCode::OK, "{}", body);
+
+		let industries: Vec<String> = serde_json::from_str(&body).unwrap();
+
+		assert!(industries.contains(&"Consumer Electronics".to_string()), "{}", body);
+		assert!(industries.contains(&"Layer 1".to_string()), "{}", body);
+
+		assert_eq!(get_asset(&db, "/industry", None).await.0, StatusCode::UNAUTHORIZED);
 	}
 
 	#[tokio::test]
