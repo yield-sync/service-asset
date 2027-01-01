@@ -27,19 +27,8 @@ pub static SEED: &[&str] = &[
 		INSERT IGNORE INTO sector
 			(sector)
 		VALUES
-			('Decentralized Exchange'),
-			('Decentralized Exchange Derivatives'),
-			('Decentralized Infrastructure'),
-			('Decentralized Insurance'),
-			('Decentralized Lending'),
-			('Decentralized Macro'),
-			('Layer Bridge'),
-			('Layer 1'),
-			('Layer 2'),
-			('Liquid Staked Derivatives'),
-			('Oracle'),
-			('Other'),
-			('Synthetic Assets')
+			('DeFi'),
+			('Other')
 		;
 	"#,
 	// Industries
@@ -215,6 +204,17 @@ pub static SEED: &[&str] = &[
 		VALUES
 			('Decentralized Exchange'),
 			('Decentralized Protocol'),
+			('Decentralized Exchange Derivatives'),
+			('Decentralized Infrastructure'),
+			('Decentralized Insurance'),
+			('Decentralized Lending'),
+			('Decentralized Macro'),
+			('Layer Bridge'),
+			('Layer 1'),
+			('Layer 2'),
+			('Liquid Staked Derivatives'),
+			('Oracle'),
+			('Synthetic Assets'),
 			('Other'),
 			('Stablecoin')
 		;

@@ -56,7 +56,7 @@ Response: `{ "asset_id": 1 }`
 Same as above, keyed on the CoinGecko id.
 
 ```json
-{ "coingecko_id": "bitcoin", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other" }
+{ "coingecko_id": "bitcoin", "name": "Bitcoin", "sector": "DeFi", "industry": "Other" }
 ```
 
 An unknown sector is stored as `Other`, an unknown industry as `Decentralized Protocol`.
@@ -87,7 +87,7 @@ most 500. Response, one entry per asset found (unknown ids are left out, duplica
 ```json
 [
 	{ "asset_id": 1, "type": "security", "name": "Apple Inc.", "sector": "Technology", "industry": "Consumer Electronics", "cik": "320193", "coingecko_id": null, "updated_at": "2026-12-20T21:04:00Z" },
-	{ "asset_id": 2, "type": "cryptocurrency", "name": "Bitcoin", "sector": "Layer 1", "industry": "Other", "cik": null, "coingecko_id": "bitcoin", "updated_at": "2026-12-20T21:04:00Z" }
+	{ "asset_id": 2, "type": "cryptocurrency", "name": "Bitcoin", "sector": "DeFi", "industry": "Other", "cik": null, "coingecko_id": "bitcoin", "updated_at": "2026-12-20T21:04:00Z" }
 ]
 ```
 

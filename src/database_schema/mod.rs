@@ -133,6 +133,48 @@ mod tests
 
 	#[tokio::test]
 	#[ignore]
+	async fn old_crypto_sectors_are_deleted_without_losing_assets()
+	{
+		dotenvy::dotenv().ok();
+
+		let db: MySqlPool = MySqlPool::connect(&std::env::var("APP__DATABASE__URL").unwrap()).await.unwrap();
+
+		prepare(&db).await.unwrap();
+
+		sqlx::query("INSERT IGNORE INTO sector (sector) VALUES ('Oracle')").execute(&db).await.unwrap();
+		sqlx::query(
+			"INSERT INTO asset (name, type, sector, industry) VALUES ('Old Sector Test', 'cryptocurrency', 'Oracle', 'Other')"
+		).execute(
+			&db
+		).await.unwrap();
+
+		let (_, statements) = migration::MIGRATIONS.iter().find(
+			|(name, _)| *name == "0005_delete_old_crypto_sectors"
+		).unwrap();
+
+		for statement in statements.iter()
+		{
+			sqlx::query(statement).execute(&db).await.unwrap();
+		}
+
+		let row: (String, String) = sqlx::query_as(
+			"SELECT sector, industry FROM asset WHERE name = 'Old Sector Test'"
+		).fetch_one(
+			&db
+		).await.unwrap();
+
+		sqlx::query("DELETE FROM asset WHERE name = 'Old Sector Test'").execute(&db).await.unwrap();
+
+		let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sector WHERE sector = 'Oracle'").fetch_one(
+			&db
+		).await.unwrap();
+
+		assert_eq!(row, ("DeFi".to_string(), "Oracle".to_string()));
+		assert_eq!(count, 0);
+	}
+
+	#[tokio::test]
+	#[ignore]
 	async fn crypto_sectors_are_merged_into_defi()
 	{
 		dotenvy::dotenv().ok();
@@ -142,6 +184,9 @@ mod tests
 		prepare(&db).await.unwrap();
 
 		sqlx::query("DELETE FROM asset WHERE name LIKE 'Defi Merge Test%'").execute(&db).await.unwrap();
+
+		// 0005 deletes this one, so put it back for this test
+		sqlx::query("INSERT IGNORE INTO sector (sector) VALUES ('Layer 1')").execute(&db).await.unwrap();
 
 		sqlx::query(
 			r#"
@@ -171,6 +216,7 @@ mod tests
 		).await.unwrap();
 
 		sqlx::query("DELETE FROM asset WHERE name LIKE 'Defi Merge Test%'").execute(&db).await.unwrap();
+		sqlx::query("DELETE FROM sector WHERE sector = 'Layer 1'").execute(&db).await.unwrap();
 
 		let expected: [(&str, &str); 3] = [("DeFi", "Layer 1"), ("DeFi", "Stablecoin"), ("Other", "Other")];
 
