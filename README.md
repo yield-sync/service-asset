@@ -104,6 +104,10 @@ it to the `cryptocurrency` row and to every position holding it. 204, or 404 if 
 
 Every sector name, alphabetically: `["Basic Materials", "Cash", ...]`. server's `/api/sector` returns this.
 
+### `GET /industry`
+
+Every industry name, alphabetically. server's `/api/industry` returns this.
+
 ## Configuration
 
 See `.env.example`.
