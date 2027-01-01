@@ -730,7 +730,8 @@ mod tests
 		let sectors: Vec<String> = serde_json::from_str(&body).unwrap();
 		let mut sorted: Vec<String> = sectors.clone();
 
-		sorted.sort();
+		// MySQL sorts without case, so "DeFi" comes after "Decentralized Exchange"
+		sorted.sort_by_key(|sector| sector.to_lowercase());
 
 		assert!(sectors.contains(&"Technology".to_string()) && sectors.contains(&"Other".to_string()), "{}", body);
 		assert_eq!(sectors, sorted);
