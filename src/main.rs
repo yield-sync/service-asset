@@ -598,7 +598,7 @@ mod tests
 			StatusCode::UNAUTHORIZED,
 		);
 
-		let body: &str = r#"{"coingecko_id":"bitcoin","name":"Bitcoin","sector":"Layer 1","industry":"Other"}"#;
+		let body: &str = r#"{"coingecko_id":"bitcoin","name":"Bitcoin","sector":"DeFi","industry":"Other"}"#;
 
 		assert_eq!(post_asset(&lazy_db(), "/asset/cryptocurrency", None, body).await.0, StatusCode::UNAUTHORIZED);
 		assert_eq!(get_asset(&lazy_db(), "/asset/security/320193", None).await.0, StatusCode::UNAUTHORIZED);
@@ -656,7 +656,7 @@ mod tests
 			&db,
 			"/asset/cryptocurrency",
 			Some(&authorization),
-			r#"{"coingecko_id":"batch-coin","name":"Batch Coin","sector":"Layer 1","industry":"Other"}"#,
+			r#"{"coingecko_id":"batch-coin","name":"Batch Coin","sector":"DeFi","industry":"Other"}"#,
 		).await;
 
 		let cryptocurrency_asset_id: u64 = asset_id_of(&body);
@@ -752,7 +752,7 @@ mod tests
 		let sectors: Vec<String> = serde_json::from_str(&body).unwrap();
 		let mut sorted: Vec<String> = sectors.clone();
 
-		// MySQL sorts without case, so "DeFi" comes after "Decentralized Exchange"
+		// MySQL sorts without case
 		sorted.sort_by_key(|sector| sector.to_lowercase());
 
 		assert!(sectors.contains(&"Technology".to_string()) && sectors.contains(&"Other".to_string()), "{}", body);
@@ -927,7 +927,7 @@ mod tests
 			&db,
 			"/asset/cryptocurrency",
 			Some(&authorization),
-			r#"{"coingecko_id":"test-coin","name":"Test Coin","sector":"Layer 1","industry":"Stablecoin"}"#,
+			r#"{"coingecko_id":"test-coin","name":"Test Coin","sector":"DeFi","industry":"Stablecoin"}"#,
 		).await;
 
 		assert_eq!(status, StatusCode::OK, "{}", body);
