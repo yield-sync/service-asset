@@ -26,8 +26,7 @@ The code that actually creates each service's tables is its migrations file.
 1. Runs its migrations (`src/database_schema/migration.rs`) that haven't run yet, recorded in
    `service_asset_schema_migration`. Every statement in `0001_initial_tables` is `IF NOT EXISTS`, so on a database
    that already has these tables it changes nothing.
-2. Seeds sectors and industries (`src/database_schema/seed.rs`; existing rows stay). Every industry belongs to one
-   sector (`industry.sector`), which the seed sets on each start.
+2. Seeds sectors and industries (`src/database_schema/seed.rs`; existing rows stay). Industries don't belong to a sector.
 3. Links assets created before this service to their CIK (through `security.asset_id`) and their CoinGecko id
    (through `cryptocurrency.asset_id`). Each step stops doing anything once that `asset_id` column is gone.
 
@@ -60,7 +59,7 @@ Same as above, keyed on the CoinGecko id.
 { "coingecko_id": "bitcoin", "name": "Bitcoin", "sector": "DeFi", "industry": "Other" }
 ```
 
-An unknown sector is stored as `Other`, an unknown industry as `Decentralized Protocol`.
+An unknown sector is stored as `Other`, an unknown industry as `DeFi - Protocol`.
 
 Response: `{ "asset_id": 3 }`
 
