@@ -54,6 +54,31 @@ pub async fn prepare(db: &MySqlPool) -> Result<(), Box<dyn std::error::Error>>
 
 		println!("Applying migration {}..", name);
 
+		// Renaming an industry has to carry its assets along. The old key's name varies, so it is looked up.
+		if *name == "0008_prefix_defi_industries"
+		{
+			let (constraint,): (String,) = sqlx::query_as(
+				r#"
+					SELECT CAST(constraint_name AS CHAR)
+					FROM information_schema.key_column_usage
+					WHERE table_schema = DATABASE() AND table_name = 'asset' AND column_name = 'industry'
+						AND referenced_table_name = 'industry'
+				"#
+			).fetch_one(
+				db
+			).await?;
+
+			sqlx::query(
+				&format!(
+					"ALTER TABLE asset DROP FOREIGN KEY `{}`, ADD CONSTRAINT asset_industry_follows_renames \
+					FOREIGN KEY (industry) REFERENCES industry(industry) ON DELETE CASCADE ON UPDATE CASCADE",
+					constraint,
+				)
+			).execute(
+				db
+			).await?;
+		}
+
 		for statement in statements.iter()
 		{
 			sqlx::query(statement).execute(db).await.map_err(|e| format!("Migration {} failed: {}", name, e))?;
@@ -193,7 +218,7 @@ mod tests
 				INSERT INTO asset (name, type, sector, industry)
 				VALUES
 					('Defi Merge Test A', 'cryptocurrency', 'Layer 1', 'Other'),
-					('Defi Merge Test B', 'cryptocurrency', 'Other', 'Stablecoin'),
+					('Defi Merge Test B', 'cryptocurrency', 'Other', 'DeFi - Stablecoin'),
 					('Defi Merge Test C', 'security', 'Other', 'Other')
 			"#
 		).execute(
@@ -218,14 +243,14 @@ mod tests
 		sqlx::query("DELETE FROM asset WHERE name LIKE 'Defi Merge Test%'").execute(&db).await.unwrap();
 		sqlx::query("DELETE FROM sector WHERE sector = 'Layer 1'").execute(&db).await.unwrap();
 
-		let expected: [(&str, &str); 3] = [("DeFi", "Layer 1"), ("DeFi", "Stablecoin"), ("Other", "Other")];
+		let expected: [(&str, &str); 3] = [("DeFi", "Layer 1"), ("DeFi", "DeFi - Stablecoin"), ("Other", "Other")];
 
 		assert_eq!(rows.iter().map(|(s, i)| (s.as_str(), i.as_str())).collect::<Vec<_>>(), expected);
 	}
 
 	#[tokio::test]
 	#[ignore]
-	async fn every_industry_belongs_to_a_sector()
+	async fn industries_have_no_sector()
 	{
 		dotenvy::dotenv().ok();
 
@@ -233,25 +258,17 @@ mod tests
 
 		prepare(&db).await.unwrap();
 
-		// As a row from before industries had sectors would look; the next start fixes it
-		sqlx::query("UPDATE industry SET sector = 'Other' WHERE industry = 'Semiconductors'").execute(&db).await.unwrap();
-
-		prepare(&db).await.unwrap();
-
-		let unassigned: Vec<(String,)> = sqlx::query_as(
-			"SELECT industry FROM industry WHERE sector = 'Other' ORDER BY industry"
-		).fetch_all(
-			&db
-		).await.unwrap();
-
-		let (sector,): (String,) = sqlx::query_as(
-			"SELECT sector FROM industry WHERE industry = 'Semiconductors'"
+		let (count,): (i64,) = sqlx::query_as(
+			r#"
+				SELECT COUNT(*)
+				FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = 'industry' AND column_name = 'sector'
+			"#
 		).fetch_one(
 			&db
 		).await.unwrap();
 
-		assert_eq!(unassigned, vec![("Other".to_string(),)]);
-		assert_eq!(sector, "Technology");
+		assert_eq!(count, 0);
 	}
 
 	#[tokio::test]

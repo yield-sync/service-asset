@@ -46,7 +46,7 @@ struct CryptocurrencyAssetRequest
 	coingecko_id: String,
 	name: String,
 
-	/// Unknown sectors are stored as "Other", unknown industries as "Decentralized Protocol"
+	/// Unknown sectors are stored as "Other", unknown industries as "DeFi - Protocol"
 	sector: String,
 	industry: String,
 }
@@ -192,7 +192,7 @@ async fn put_cryptocurrency_asset(
 				?,
 				'cryptocurrency',
 				COALESCE((SELECT s.sector FROM sector s WHERE s.sector = ?), 'Other'),
-				COALESCE((SELECT i.industry FROM industry i WHERE i.industry = ?), 'Decentralized Protocol')
+				COALESCE((SELECT i.industry FROM industry i WHERE i.industry = ?), 'DeFi - Protocol')
 			)
 			ON DUPLICATE KEY UPDATE
 				id = LAST_INSERT_ID(id),
@@ -772,7 +772,7 @@ mod tests
 		let industries: Vec<String> = serde_json::from_str(&body).unwrap();
 
 		assert!(industries.contains(&"Consumer Electronics".to_string()), "{}", body);
-		assert!(industries.contains(&"Layer 1".to_string()), "{}", body);
+		assert!(industries.contains(&"DeFi - Layer 1".to_string()), "{}", body);
 
 		assert_eq!(get_asset(&db, "/industry", None).await.0, StatusCode::UNAUTHORIZED);
 	}
@@ -927,7 +927,7 @@ mod tests
 			&db,
 			"/asset/cryptocurrency",
 			Some(&authorization),
-			r#"{"coingecko_id":"test-coin","name":"Test Coin","sector":"DeFi","industry":"Stablecoin"}"#,
+			r#"{"coingecko_id":"test-coin","name":"Test Coin","sector":"DeFi","industry":"DeFi - Stablecoin"}"#,
 		).await;
 
 		assert_eq!(status, StatusCode::OK, "{}", body);
@@ -957,7 +957,7 @@ mod tests
 		assert_eq!(count, 1);
 		assert_eq!(name, "Test Coin 2");
 		assert_eq!(sector, "Other", "unknown sector falls back to Other");
-		assert_eq!(industry, "Decentralized Protocol", "unknown industry falls back to Decentralized Protocol");
+		assert_eq!(industry, "DeFi - Protocol", "unknown industry falls back to Decentralized Protocol");
 		assert_eq!(asset_type, "cryptocurrency");
 
 		sqlx::query("DELETE FROM asset WHERE cryptocurrency_coingecko_id = 'test-coin'").execute(&db).await.unwrap();
